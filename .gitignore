@@ -1,0 +1,36 @@
+# ไฟล์ในรายการนี้จะไม่ถูกบันทึกขึ้น Git
+# แพ็กเกจของ Node.js, ผลการ build และไฟล์ค่าลับ (.env มีผลกับทุกโฟลเดอร์ เช่น
+# deploy/.env ด้วย ส่วนไฟล์ตัวอย่าง .env.example ยังขึ้น Git ได้ตามปกติ)
+node_modules/
+npm-debug.log
+.env
+.env.production
+backend/.env.production
+build/
+dist/
+
+# ผลการ build สำหรับ Production ของ Nuxt
+frontend/.output
+
+# ผลการทดสอบ E2E ของ Playwright (ภาพหน้าจอ, trace, รายงาน) สร้างใหม่ทุกครั้งที่รัน
+frontend/test-results/
+frontend/playwright-report/
+frontend/playwright/.cache/
+
+# ไฟล์บันทึกการทำงาน (log)
+*.log
+
+# Local convenience launcher scripts (up.cmd / up.ps1 / up.sh) — ของเครื่อง
+# แต่ละคนเอง ไม่ใช่ไฟล์ส่วนกลางของ repo
+/up.*
+
+# ไฟล์ที่ถูกอัปโหลดจริงตอน dev (bind-mount ./backend/uploads:/app/uploads ใน
+# docker-compose.yml) ไม่ใช่ source code เก็บเฉพาะโครงสร้างโฟลเดอร์ไว้ด้วย
+# .gitkeep พอ ตัวไฟล์จริงไม่ควรขึ้น git
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+# ไฟล์ที่ Nuxt build/generate ขึ้นมาเองทุกครั้ง (type ไฟล์, manifest ฯลฯ)
+# ไม่ใช่ source code ที่ต้องแก้ไขด้วยมือ
+frontend/.nuxt/
+

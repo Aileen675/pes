@@ -1,0 +1,51 @@
+# ทางเลือก: รันเฉพาะ MySQL + phpMyAdmin ใช้ตอนอยากรัน backend / frontend ตรง ๆ
+# บนเครื่องด้วย npm โดยไม่ต้อง build image
+#   docker network create app_net      (ถ้ายังไม่มี)
+#   docker compose -f docker-compose_mysql.yml up -d
+# ใช้แทน docker-compose.yml (เลือกอย่างใดอย่างหนึ่ง) ทั้งสองไฟล์อยู่โฟลเดอร์เดียวกัน
+# จึงใช้ container และข้อมูลฐานข้อมูลชุดเดียวกัน
+services:
+  db:
+      image: mysql:8.0
+      command: >
+        --character-set-server=utf8mb4
+        --collation-server=utf8mb4_unicode_ci
+      ports:
+      # ถ้าชนกับ MySQL ของ XAMPP ให้แก้เลขซ้าย เช่น "3307:3306" และแก้ DB_PORT ใน .env
+      - "3306:3306"    # เปิดพอร์ต MySQL ออกมาหา host
+      environment:
+        MYSQL_ROOT_PASSWORD: rootpassword
+        MYSQL_DATABASE: skills_db
+        MYSQL_USER: user1
+        MYSQL_PASSWORD: user1_1234
+        TZ: Asia/Bangkok
+      volumes:
+        - db_data:/var/lib/mysql
+        - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+        
+      healthcheck:
+        # -h 127.0.0.1 = ตรวจผ่าน TCP จะได้ไม่ขึ้น healthy ตอน MySQL ยังโหลด schema.sql
+        test: ["CMD","mysqladmin","ping","-h","127.0.0.1","-uroot","-prootpassword"]
+        interval: 10s
+        timeout: 5s
+        retries: 10
+        start_period: 60s
+      networks: [app_net]
+
+  phpmyadmin:
+    image: phpmyadmin:latest
+    environment:
+      PMA_HOST: db
+      PMA_USER: root
+      PMA_PASSWORD: rootpassword
+    ports:
+      - "8080:80"
+    depends_on:
+      - db
+    networks: [app_net]
+volumes:
+  db_data:
+
+networks:
+  app_net:
+    external: true

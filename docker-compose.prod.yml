@@ -1,0 +1,96 @@
+# สำหรับเครื่อง "Production": ไม่ build ที่เครื่องนี้ แต่ดึง image สำเร็จรูปจาก Registry
+# ปกติ Pipeline (.gitlab-ci.yml) เป็นผู้ส่งไฟล์นี้ไปที่ /opt/vecskill แล้วสั่งรันให้
+# ถ้าจะสั่งเองบนเครื่อง Production:
+#   docker compose -f docker-compose.prod.yml --env-file .env.production up -d
+# ต้องมี .env.production, deploy/.env, deploy/schema.sql (Pipeline เป็นผู้ส่งไป)
+# และ network app_net อยู่ก่อน
+services:
+  db:
+    image: mysql:8.0
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-skills_db}
+      MYSQL_USER: ${MYSQL_USER:-user1}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      TZ: Asia/Bangkok
+    volumes:
+      - db_data:/var/lib/mysql
+      # schema.sql ทำงานเฉพาะตอนฐานข้อมูลยังว่าง (deploy ครั้งแรก) หลังจากนั้นคง mount
+      # ไว้ได้โดยไม่มีผลอะไร
+      # การ deploy ส่งไปเฉพาะไฟล์ที่จำเป็น ไม่ใช่ทั้ง repo: Pipeline คัดลอก schema.sql
+      # ที่ root ของ repo (ไฟล์เดียวกับที่เครื่องพัฒนาใช้) ไปไว้ใน deploy/ บนเครื่อง
+      # Production จึงมี schema.sql ต้นฉบับไฟล์เดียว ไม่ต้องเก็บสำเนาซ้ำใน repo
+      - ./deploy/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      # ต้องมี -h 127.0.0.1 ให้ตรวจผ่าน TCP: ตอนสร้างฐานข้อมูลครั้งแรก MySQL จะเปิด
+      # server ชั่วคราว (ยังไม่เปิดพอร์ต) ถ้าตรวจผ่าน socket จะขึ้น healthy เร็วเกินไป
+      # แล้ว backend ต่อฐานข้อมูลไม่ได้ (ECONNREFUSED) อยู่ช่วงหนึ่ง
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s # เผื่อเวลาโหลด schema.sql ครั้งแรกบนเครื่องที่ช้า
+    restart: unless-stopped
+    networks: [app_net]
+
+  # ไม่รันเองตอน deploy เปิดเฉพาะเวลาต้องการจัดการฐานข้อมูล ด้วยคำสั่ง:
+  #   docker compose -f docker-compose.prod.yml --env-file .env.production --profile tools up -d phpmyadmin
+  phpmyadmin:
+    image: phpmyadmin:latest
+    profiles: ["tools"]
+    environment:
+      PMA_HOST: db
+      PMA_USER: root
+      PMA_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+    ports:
+      - "8080:80"
+    depends_on:
+      - db
+    restart: unless-stopped
+    networks: [app_net]
+
+  backend:
+    # ชื่อ image = <Registry>/<IMAGE_NAME>-backend:<tag>
+    # ค่าหลังเครื่องหมาย :- คือค่าเริ่มต้นเมื่อไม่ได้กำหนดตัวแปรนั้น
+    image: ${CI_REGISTRY:-registry.vecskill.ovec}/${IMAGE_NAME:-vecskill}-backend:${IMAGE_TAG:-latest}
+    env_file:
+      - ./deploy/.env
+    environment:
+      # backend คุยกับฐานข้อมูลผ่าน network ภายในของ compose จึงต้องใช้ชื่อ "db"
+      # ห้ามใช้ localhost (ใน container หมายถึงตัว backend เอง)
+      DB_HOST: db
+    ports:
+      - "7000:7000"
+    volumes:
+      - uploads_data:/app/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [app_net]
+
+  frontend:
+    image: ${CI_REGISTRY:-registry.vecskill.ovec}/${IMAGE_NAME:-vecskill}-frontend:${IMAGE_TAG:-latest}
+    environment:
+      NITRO_PORT: 3000
+      # Browser เรียก URL นี้ตรง ๆ จึงต้องเป็นที่อยู่ที่เครื่องผู้ใช้เข้าถึงได้
+      # (ไม่ใช่ชื่อ service ภายใน เช่น "backend") ค่าเริ่มต้นคือเครื่อง Production
+      # ตามคู่มือ ถ้า IP ต่างจากนี้ให้ตั้ง NUXT_PUBLIC_API_BASE ใน .env.production
+      NUXT_PUBLIC_API_BASE: ${NUXT_PUBLIC_API_BASE:-http://192.168.100.102:7000}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    restart: unless-stopped
+    networks: [app_net]
+
+volumes:
+  db_data:
+  uploads_data:
+
+networks:
+  app_net:
+    external: true

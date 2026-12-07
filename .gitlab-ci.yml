@@ -1,0 +1,248 @@
+stages: [test, "build and push", deploy]
+
+# ===== ตัวแปรกลางของทั้ง Pipeline =====
+variables:
+  DOCKER_DRIVER: overlay2 # ให้ Docker-in-Docker ใช้ storage driver แบบ overlay2 (เร็วและเสถียรกว่า default)
+  # ปิด TLS ระหว่าง docker client กับ dind service ไปเลย (ใช้พอร์ตธรรมดา 2375
+  # แทน TLS พอร์ต 2376) — ตั้งค่า TLS ให้ครบ (ต้องมีทั้ง DOCKER_HOST, DOCKER_TLS_VERIFY,
+  # DOCKER_CERT_PATH ให้ตรงกันหมด) แล้วยังเจอปัญหา mismatch ซ้ำๆ อยู่ดี เนื่องจากนี่
+  # เป็นแค่การสื่อสารภายใน job เดียวกันชั่วคราว (ไม่ใช่ traffic ข้ามเครื่องจริง) จึง
+  # ตัดความซับซ้อนทิ้งไปเลย ปลอดภัยเพียงพอสำหรับบริบทนี้
+  DOCKER_TLS_CERTDIR: ""
+  DOCKER_HOST: "tcp://docker:2375"
+  IMAGE_NAME: "vecskill" # ชื่อของ image ที่ build (ไม่รวม tag) — ต้องตรงกับ docker-compose.prod.yml เสมอ
+  IMAGE_TAG: "${CI_COMMIT_SHORT_SHA}" # tag ของ image ที่ build = short SHA ของ commit นี้ (ไล่ย้อนได้ว่า image มาจาก commit ไหน)
+  BACKEND_IMAGE: "${CI_REGISTRY}/${IMAGE_NAME}-backend:${IMAGE_TAG}" # ชื่อเต็มของ backend image ที่จะ push ขึ้น registry — ต้องตรงกับ tag ":latest" ด้านล่างและกับ docker-compose.prod.yml เสมอ
+  FRONTEND_IMAGE: "${CI_REGISTRY}/${IMAGE_NAME}-frontend:${IMAGE_TAG}" # ชื่อเต็มของ frontend image ที่จะ push ขึ้น registry — ต้องตรงกับ tag ":latest" ด้านล่างและกับ docker-compose.prod.yml เสมอ
+
+  # === เครื่องปลายทางสำหรับ Deploy (Production) — แก้ให้ตรงกับระบบของคุณ ===
+  DEPLOY_HOST: "192.168.100.102" # IP/host ของเครื่อง production ที่จะ ssh เข้าไป deploy
+  DEPLOY_PORT: "22" # พอร์ต SSH ของเครื่อง production
+  DEPLOY_USER: "devops" # user ที่ใช้ ssh เข้าเครื่อง production
+  DEPLOY_PATH: "/opt/vecskill" # โฟลเดอร์ปลายทางบนเครื่อง production ที่เก็บไฟล์ compose/deploy
+  # สวิตช์เลือกโหมด deploy ของ job "deploy_prod" ด้านล่าง:
+  #   "true"  (ค่าที่ตั้งไว้ในไฟล์นี้) = deploy อัตโนมัติทันทีที่ stage ก่อนหน้าผ่านบน main
+  #   "false" = ต้องกดปุ่ม Play เองเท่านั้น (ปลอดภัยกว่า กันพลาด deploy)
+  # เปลี่ยนค่าได้ 2 ทาง: (1) แก้บรรทัดนี้ตรงๆ แล้ว commit, หรือ (2) ตั้งเป็น
+  # Project CI/CD Variable ชื่อ AUTO_DEPLOY ที่หน้าเว็บ GitLab (Settings → CI/CD
+  # → Variables) ซึ่งจะไปทับค่า default ของบรรทัดนี้โดยไม่ต้องแก้ไฟล์เลย
+  AUTO_DEPLOY: "true"
+
+default:
+  tags: [docker] # ใช้ runner ที่มี tag "docker" เท่านั้น (ต้องรองรับการรัน docker)
+  cache:
+    key: ${CI_COMMIT_REF_SLUG} # แยก cache ต่อ branch/tag เพื่อไม่ให้ branch อื่นมาทับ cache กัน
+    paths:
+      - frontend/node_modules # cache node_modules ของ frontend ไว้ ให้ npm ci รอบถัดไปเร็วขึ้น
+      - backend/node_modules # cache node_modules ของ backend ไว้เช่นกัน
+
+# ===== ขั้นทดสอบ (TEST) =====
+# test_backend ยิง request เข้า Express app จริง ซึ่งคิวรี MySQL จริงตรงๆ ผ่าน
+# knex (ดู backend/db/knex.js — ไม่มี mock/repository layer ให้ปลอมฐานข้อมูล)
+# จึงต้องมี MySQL ตัวจริงให้เทสต์ต่อ ไม่งั้นพังด้วย ECONNREFUSED 127.0.0.1:3306
+# ทุกเทสต์ที่แตะฐานข้อมูล — ใช้ GitLab CI "services:" แนบ container mysql:8.0
+# เข้ามาคู่กับ job นี้ (เรียกผ่าน hostname ตาม alias "mysql" จากในนี้) แล้ว
+# seed ข้อมูลด้วย schema.sql (ที่ root ของ repo) ก่อนรัน npm test ทุกครั้ง
+test_backend:
+  stage: test
+  image: node:20-alpine # ใช้ Node เวอร์ชันเบา ๆ สำหรับรันเทส ไม่ต้องมี Docker
+  services:
+    - name: mysql:8.0 # GitLab auto-assign alias "mysql" ให้เองจากชื่อ image อยู่แล้ว (ดู DB_HOST ด้านล่าง)
+      command: ["--default-authentication-plugin=mysql_native_password"]
+      # mysql:8.0 default ใช้ auth plugin "caching_sha2_password" สำหรับ root ซึ่ง
+      # mariadb-client บน Alpine ไม่มีปลั๊กอินนี้ติดมาด้วย (เป็นของเฉพาะ Oracle MySQL)
+      # ทำให้ login ไม่ได้ (ERROR 1045: Plugin caching_sha2_password could not be
+      # loaded) สั่งให้ MySQL กลับไปใช้ mysql_native_password แทน ซึ่งเข้ากันได้กับ
+      # ทั้งสองฝั่ง — ใช้ได้เฉพาะ database ชั่วคราวของ CI job นี้เท่านั้น
+  variables:
+    MYSQL_ROOT_PASSWORD: rootpassword # image mysql:8.0 อ่านตัวแปรนี้เองตอน container เริ่มทำงานครั้งแรก
+    MYSQL_DATABASE: skills_db
+    DB_HOST: mysql # ให้ backend/db/knex.js ต่อผ่าน alias ของ service แทน default 127.0.0.1
+    DB_PORT: "3306"
+    DB_USER: root # ใช้ root ตรงๆ เพราะ schema.sql มี CREATE DATABASE/DROP TABLE ที่ user ทั่วไปไม่มีสิทธิ์
+    DB_PASS: rootpassword
+    DB_NAME: skills_db
+  before_script:
+    - apk add --no-cache mysql-client # เอา `mysql`/`mysqladmin` CLI มาใช้ seed ฐานข้อมูล (ไม่มีมาให้ใน node:20-alpine ปกติ)
+    - |
+      for i in $(seq 1 30); do # รอ MySQL service พร้อมรับการเชื่อมต่อก่อน (container เพิ่งสตาร์ท อาจยังไม่พร้อมทันที)
+        mysqladmin ping -h mysql -u root -p"$MYSQL_ROOT_PASSWORD" --skip-ssl --silent && break
+        sleep 2
+      done
+    # --skip-ssl: mariadb-client เวอร์ชันใหม่บน Alpine default บังคับต่อด้วย TLS
+    # ซึ่งไม่ผ่าน self-signed certificate ที่ image mysql:8.0 สร้างขึ้นเองอัตโนมัติ
+    # ปิดไว้เพราะ container นี้เป็นของชั่วคราวเฉพาะ job นี้เท่านั้น ไม่ใช่ข้อมูลจริง
+    - mysql -h mysql -u root -p"$MYSQL_ROOT_PASSWORD" --skip-ssl < schema.sql # โหลด schema+seed data เข้า MySQL service ของ job นี้ (schema.sql มี CREATE DATABASE/USE ของตัวเองอยู่แล้ว)
+  script:
+    - cd backend # เข้าไปที่โฟลเดอร์ backend ก่อนรันคำสั่ง npm
+    - npm ci # ติดตั้ง dependency ตาม package-lock.json แบบ reproducible (เร็ว/นิ่งกว่า npm install)
+    - npm run lint --if-present # รัน lint ถ้ามีสคริปต์ "lint" ใน package.json เท่านั้น ไม่มีก็ข้ามไปเฉย ๆ
+    - npm test --if-present # รัน unit test ถ้ามีสคริปต์ "test" ใน package.json เท่านั้น
+  rules:
+    - changes: ["backend/**"] # รันเฉพาะตอนมีการแก้ไฟล์ใน backend/
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" # หรือรันเสมอเมื่อเป็น pipeline ของ merge request
+
+test_frontend:
+  stage: test
+  image: node:20-alpine
+  script:
+    - cd frontend # เข้าไปที่โฟลเดอร์ frontend ก่อนรันคำสั่ง npm
+    - npm ci # ติดตั้ง dependency ตาม package-lock.json
+    - npm run lint --if-present # รัน lint ถ้ามีสคริปต์ "lint"
+    - npm test --if-present # รัน unit test ถ้ามีสคริปต์ "test"
+  rules:
+    - changes: ["frontend/**"] # รันเฉพาะตอนมีการแก้ไฟล์ใน frontend/
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" # หรือรันเสมอเมื่อเป็น pipeline ของ merge request
+
+# ===== ขั้นสร้างและส่ง Image (BUILD AND PUSH ด้วย Docker-in-Docker) =====
+# Build/push ใช้ "insecure registry" (HTTP ตรงพอร์ต :5000 ไม่ผ่าน Caddy) เสมอ
+# ตามคำแนะนำของคู่มือ Runner — เพราะ dind เป็น container ชั่วคราวใหม่ทุก job การเอา
+# Caddy internal CA ไป trust ในนั้นทำได้ยากและไม่คุ้มค่า จึงตั้ง CI/CD variable
+# CI_REGISTRY = registry:5000 (ชื่อสั้น ไม่ใช่ registry.vecskill.ovec:5000) ไว้ใช้
+# เฉพาะสอง job นี้ (build_backend/build_frontend) — ต้องใช้ชื่อสั้นเพราะ dind วิ่ง
+# อยู่ใน network "app_net" ซึ่ง Docker internal DNS (127.0.0.11) resolve ให้แค่ชื่อ
+# container สั้นๆ เท่านั้น ไม่ใช่ FQDN (container ของ registry ไม่ได้ตั้ง hostname:
+# เป็น FQDN ไว้แบบที่ gitlab ทำ — ดูเหตุผลเดียวกันที่คู่มือ Runner ใช้ http://gitlab
+# แทน https://gitlab.vecskill.ovec ตอน register) ส่วนฝั่ง Production (deploy_prod
+# ด้านล่าง) ไม่ได้รับค่านี้มา จะใช้ค่า default ของ docker-compose.prod.yml เอง คือ
+# registry.vecskill.ovec (ผ่าน Caddy HTTPS, คนละเครื่องคนละ network) แทน — pull ได้
+# ภาพเดียวกันเป๊ะ เพราะเป็น registry ตัวเดียวกัน แค่เข้าถึงผ่านคนละ "ประตู"
+#
+# 📌 ถ้า Registry อยู่คนละเครื่อง/คนละ IP กับ GitLab+Runner (ไม่เหมือนในโปรเจกต์นี้
+# ที่อยู่ host เดียวกันหมด — GitLab/Runner/Caddy/Registry = 10.20.30.101 ทั้งหมด):
+#   - ชื่อสั้น "registry" (ที่ใช้อยู่ตอนนี้) จะ "ใช้ไม่ได้อีกต่อไป" เพราะชื่อสั้นแบบนี้
+#     resolve ได้แค่ภายใน Docker network เดียวกัน (app_net) บน host เดียวกันเท่านั้น
+#     — dind วิ่งอยู่บน host ของ Runner จะมองไม่เห็น container ชื่อ "registry" ที่
+#     อยู่อีกเครื่องเลย (คนละ Docker daemon คนละ network กันโดยสิ้นเชิง)
+#   - ต้องเปลี่ยน CI_REGISTRY ให้เป็น "<IP จริงของเครื่อง Registry>:5000" แทน (เช่น
+#     "10.20.30.99:5000") และปรับ --insecure-registry ด้านล่างให้ตรงกัน
+#   - ถ้าอยากใช้ FQDN (registry.vecskill.ovec:5000) แทน IP ตรงๆ ต้องมี DNS หรือเพิ่ม
+#     /etc/hosts บนเครื่อง Runner เอง (วิธีเดียวกับที่ทำบน Production ในบท HTTPS
+#     ภายใน ขั้นตอน 3.4 — แค่ย้ายมาทำที่เครื่อง Runner แทน) เพราะ dind ไม่ได้ใช้
+#     DNS ภายใน Docker network แล้ว ต้องพึ่ง DNS/hosts ของ OS เหมือน Production
+#   - ตรวจสอบ firewall ระหว่างเครื่อง Runner ↔ เครื่อง Registry ด้วยว่าพอร์ต 5000
+#     เปิดให้เข้าถึงจากภายนอกได้ (ไม่ใช่แค่ localhost ของเครื่อง Registry เอง)
+.build_template:
+  image: docker:26 # ใช้ docker CLI image เพื่อสั่ง build/push
+  services:
+    - name: docker:26-dind # รัน Docker daemon แยกเป็น service ข้างใน job (Docker-in-Docker) ให้ docker CLI คุยด้วย
+      command: ["--insecure-registry=registry:5000"] # อนุญาตให้ dind คุยกับ registry ผ่าน HTTP ตรง (ไม่มี TLS) เฉพาะ host:port นี้ — ใช้ชื่อสั้นตามเหตุผลข้างบน
+  # ตั้งใจไม่มี "docker login" เลย เพราะ registry ของเรา (registry:2 เปล่าๆ) ไม่มี
+  # ระบบ auth ใดๆ อยู่แล้ว — เคยใส่ step นี้ไว้แบบมีเงื่อนไข (if $CI_REGISTRY_USER)
+  # แต่โปรเจกต์นี้เปิด "Container Registry" (ของ GitLab เอง) ไว้ ทำให้ GitLab
+  # auto-inject CI_REGISTRY_USER=gitlab-ci-token/CI_REGISTRY_PASSWORD=$CI_JOB_TOKEN
+  # เข้าทุก job เสมอ เงื่อนไขเลยเป็นจริงทุกครั้งโดยไม่ตั้งใจ แล้วพยายาม login แบบ
+  # HTTPS ไปที่ host:port ที่เป็น insecure HTTP ของเรา ทำให้ job พังซ้ำๆ ลบออก
+  # ถาวรเหมือนที่ทำกับ deploy_prod ไปแล้ว ดีกว่าพึ่งพาเงื่อนไขที่ควบคุมไม่ได้นี้
+
+build_backend:
+  stage: "build and push"
+  extends: .build_template
+  needs: ["test_backend"] # รอให้ test_backend ผ่านก่อน ถึงจะเริ่ม build
+  script:
+    - docker build -t "$BACKEND_IMAGE" ./backend # build image ของ backend จาก backend/Dockerfile ตั้ง tag ตาม commit sha
+    - docker push "$BACKEND_IMAGE" # push image ที่เพิ่ง build ขึ้น registry
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "main" ]; then                                  # เฉพาะ branch main เท่านั้นที่จะอัปเดต tag "latest"
+        docker tag "$BACKEND_IMAGE" "${CI_REGISTRY}/${IMAGE_NAME}-backend:latest"     # ตั้งชื่อ tag เพิ่มเป็น :latest ให้ image เดียวกัน
+        docker push "${CI_REGISTRY}/${IMAGE_NAME}-backend:latest"                    # push tag :latest ขึ้น registry ด้วย
+      fi
+  rules:
+    - if: $CI_COMMIT_BRANCH
+      changes: ["backend/**"] # build เฉพาะตอนมีการแก้ไฟล์ใน backend/ และอยู่บน branch ใดก็ได้
+
+build_frontend:
+  stage: "build and push"
+  extends: .build_template
+  needs: ["test_frontend"] # รอให้ test_frontend ผ่านก่อน ถึงจะเริ่ม build
+  script:
+    - docker build -t "$FRONTEND_IMAGE" ./frontend # build image ของ frontend จาก frontend/Dockerfile
+    - docker push "$FRONTEND_IMAGE" # push image ที่เพิ่ง build ขึ้น registry
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "main" ]; then                                   # เฉพาะ branch main เท่านั้นที่จะอัปเดต tag "latest"
+        docker tag "$FRONTEND_IMAGE" "${CI_REGISTRY}/${IMAGE_NAME}-frontend:latest"    # ตั้งชื่อ tag เพิ่มเป็น :latest ให้ image เดียวกัน
+        docker push "${CI_REGISTRY}/${IMAGE_NAME}-frontend:latest"                     # push tag :latest ขึ้น registry ด้วย
+      fi
+  rules:
+    - if: $CI_COMMIT_BRANCH
+      changes: ["frontend/**"] # build เฉพาะตอนมีการแก้ไฟล์ใน frontend/
+
+# ===== ขั้นนำขึ้นใช้งาน (DEPLOY: SSH ไปเครื่อง Production แล้วรัน docker compose) =====
+deploy_prod:
+  stage: deploy
+  image: alpine:3.20
+  needs:
+    - job: build_backend
+      optional: true # ถ้า build_backend ไม่ได้รัน (เช่นไม่ได้แก้ backend/) ก็ยัง deploy ต่อได้
+    - job: build_frontend
+      optional: true # เช่นเดียวกันกับฝั่ง frontend
+  environment:
+    name: production
+    url: http://$DEPLOY_HOST:3000
+    on_stop: stop_prod # ถ้ากด Stop environment ใน GitLab จะเรียก job stop_prod ให้แทน
+  before_script:
+    - apk add --no-cache openssh-client rsync bash # ติดตั้งเครื่องมือที่ต้องใช้ (ssh, rsync) บน alpine image ที่เบามาก ๆ
+    - mkdir -p ~/.ssh && chmod 700 ~/.ssh # เตรียมโฟลเดอร์เก็บ ssh key ให้สิทธิ์ตามที่ ssh ต้องการ
+    - echo "$DEPLOY_PRIV_KEY" > ~/.ssh/id_ed25519 # เขียน private key จาก CI/CD Variable DEPLOY_PRIV_KEY ลงไฟล์ (ตั้งเป็น Masked ไม่ได้ เพราะมีหลายบรรทัด)
+    - chmod 600 ~/.ssh/id_ed25519 # จำกัดสิทธิ์ไฟล์ key ให้อ่านได้เฉพาะเจ้าของ ไม่งั้น ssh จะปฏิเสธใช้ key นี้
+    - ssh-keyscan -p "${DEPLOY_PORT}" "$DEPLOY_HOST" >> ~/.ssh/known_hosts || true # เพิ่ม host key ของปลายทางล่วงหน้า กันค้างรอ prompt yes/no (|| true กันพังถ้า keyscan ล้มเหลว)
+    - export REMOTE_DIR="${DEPLOY_PATH}" # ตั้งตัวแปรย่อไว้ใช้อ้างอิงต่อในขั้นตอนถัดไป
+  script:
+    # ส่งไป Production เฉพาะ docker-compose.prod.yml และไฟล์ในโฟลเดอร์ deploy/
+    # ไม่ส่งซอร์สโค้ดไป เพราะ Production ดึง image สำเร็จรูปจาก Registry มารันเท่านั้น
+    - ssh -p "$DEPLOY_PORT" -i ~/.ssh/id_ed25519 "${DEPLOY_USER}@${DEPLOY_HOST}" "sudo mkdir -p $REMOTE_DIR/deploy && sudo chown -R \$USER:\$USER $REMOTE_DIR" # สร้างโฟลเดอร์ปลายทางถ้ายังไม่มี แล้วเปลี่ยนเจ้าของให้ user ที่ deploy ใช้ จะได้ rsync ได้โดยไม่ต้อง sudo ทุกครั้ง
+    - rsync -avz -e "ssh -p ${DEPLOY_PORT} -i ~/.ssh/id_ed25519" docker-compose.prod.yml "${DEPLOY_USER}@${DEPLOY_HOST}:$REMOTE_DIR/" # ส่งไฟล์ compose สำหรับ production ไปที่เครื่องปลายทาง
+    - rsync -avz -e "ssh -p ${DEPLOY_PORT} -i ~/.ssh/id_ed25519" schema.sql deploy/.env.example "${DEPLOY_USER}@${DEPLOY_HOST}:$REMOTE_DIR/deploy/" # ส่ง schema.sql ตัวเดียวกับที่ dev ใช้ (root ของ repo — ไม่มีสำเนาซ้ำใน deploy/ แล้ว) + ไฟล์ตัวอย่าง .env (ไม่ใช่ .env จริงที่มี secret)
+    # ตั้งใจไม่มีขั้นตอน "docker login" บน Production เลย เพราะ registry ของเรา
+    # (registry:2 เปล่าๆ ตามบท การติดตั้ง Registry & UI) ไม่มีระบบ auth ใดๆ อยู่แล้ว
+    # — ถ้าเผลอใส่ step นี้กลับมา ระวัง: โปรเจกต์นี้ถ้าเปิด "Container Registry"
+    # (ของ GitLab เอง) ไว้ใน Settings จะทำให้ $CI_REGISTRY_USER/$CI_REGISTRY_PASSWORD
+    # ถูก auto-inject เข้าทุก job เสมอ (ไม่ว่าเราจะใช้งานจริงหรือไม่) แล้วค่า
+    # $CI_REGISTRY ที่เราตั้งเอง (registry:5000 แบบ insecure สำหรับ
+    # build/push) จะถูกเอาไป login ผิดที่ผิดทาง (ลอง HTTPS ไปพอร์ต 5000 ซึ่งไม่มี
+    # อะไรรออยู่) ทำให้ job พังแบบงงๆ แบบที่เจอมาแล้ว
+    # ไฟล์ .env.production และ deploy/.env (เก็บรหัสผ่านฐานข้อมูลและค่าลับ) ต้องสร้าง
+    # ด้วยมือครั้งเดียวบนเครื่อง Production — job นี้ไม่สร้างและไม่เขียนทับไฟล์ทั้งสอง
+    # จงใจ "ไม่" ส่ง CI_REGISTRY ไปด้วย (ต่างจาก build_backend/build_frontend ที่ใช้
+    # registry:5000 แบบ insecure) — ปล่อยให้ไม่มีตัวแปรนี้บนเครื่อง
+    # production เลย ตัว docker-compose.prod.yml จะได้ fallback ไปใช้ค่า default ของ
+    # มันเอง (${CI_REGISTRY:-registry.vecskill.ovec} => registry.vecskill.ovec ไม่มี
+    # พอร์ต) ซึ่งเป็นเส้นทาง HTTPS ผ่าน Caddy internal CA ตามที่ตั้งค่า trust ไว้ที่
+    # เครื่อง production แล้ว (ดูบท HTTPS ภายใน ขั้นตอน 3.4)
+    # ส่ง IMAGE_NAME ไปด้วย (เช่นเดียวกับ IMAGE_TAG) ไม่งั้น docker-compose.prod.yml
+    # จะ fallback ไปใช้ default ของตัวเอง (${IMAGE_NAME:-vecskill}) เสมอ ซึ่งอาจไม่
+    # ตรงกับชื่อ image ที่ build_backend/build_frontend push ขึ้นจริง ถ้าเคยแก้
+    # ตัวแปร IMAGE_NAME ไว้ที่ด้านบนของไฟล์นี้เป็นค่าอื่นที่ไม่ใช่ "vecskill"
+    - ssh -p "$DEPLOY_PORT" -i ~/.ssh/id_ed25519 "${DEPLOY_USER}@${DEPLOY_HOST}" "cd $REMOTE_DIR && IMAGE_NAME='${IMAGE_NAME}' IMAGE_TAG='latest' NUXT_PUBLIC_API_BASE='http://${DEPLOY_HOST}:7000' docker compose -f docker-compose.prod.yml --env-file .env.production pull" # ให้เครื่อง production ดึง (pull) image เวอร์ชันล่าสุดจาก registry มาเตรียมไว้ก่อน
+    - ssh -p "$DEPLOY_PORT" -i ~/.ssh/id_ed25519 "${DEPLOY_USER}@${DEPLOY_HOST}" "cd $REMOTE_DIR && IMAGE_NAME='${IMAGE_NAME}' IMAGE_TAG='latest' NUXT_PUBLIC_API_BASE='http://${DEPLOY_HOST}:7000' docker compose -f docker-compose.prod.yml --env-file .env.production up -d --remove-orphans" # รัน/รีสตาร์ท container ด้วย image ที่เพิ่ง pull มา และลบ container เก่าที่ไม่อยู่ใน compose แล้วทิ้ง (--remove-orphans)
+  rules:
+    # Deploy เฉพาะ branch main เท่านั้นเสมอ แต่เลือกได้ว่าจะ "กด Play เอง" หรือ
+    # "รันอัตโนมัติทันทีที่ build ผ่าน" ผ่านตัวแปร AUTO_DEPLOY (ดูคำอธิบายที่
+    # ประกาศตัวแปรนี้ไว้ด้านบนของไฟล์) — GitLab เช็ค rules ทีละข้อตามลำดับ แล้ว
+    # ใช้ข้อ "แรก" ที่ตรงเงื่อนไขเท่านั้น ดังนั้นถ้า AUTO_DEPLOY=true ข้อแรกจะ
+    # ตรงก่อนแล้วหยุด (ไม่ไปเจอข้อสองที่บังคับ manual อีก)
+    - if: '$CI_COMMIT_BRANCH == "main" && $AUTO_DEPLOY == "true"'
+      when: on_success # รันต่ออัตโนมัติทันทีที่ stage ก่อนหน้า (build and push) ผ่าน ไม่ต้องกดอะไรเลย
+      allow_failure: false
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual # AUTO_DEPLOY ไม่ใช่ "true" — ต้องกดปุ่ม Play เองจากหน้า Pipelines เท่านั้น ปลอดภัยกว่า กันพลาด deploy ขึ้น production โดยไม่ตั้งใจ
+      allow_failure: false # ถ้า job นี้ fail ให้ pipeline แสดงว่า fail จริง ๆ ไม่ข้ามเฉย ๆ
+
+# ===== หยุดระบบบน Production (กดเองเมื่อต้องการ) =====
+stop_prod:
+  stage: deploy
+  image: alpine:3.20
+  environment:
+    name: production
+    action: stop # บอก GitLab ว่า job นี้คือการ "หยุด" environment production
+  before_script:
+    - apk add --no-cache openssh-client # ติดตั้งแค่ ssh client (ไม่ต้องใช้ rsync ในขั้นตอนนี้)
+    - mkdir -p ~/.ssh && chmod 700 ~/.ssh # เตรียมโฟลเดอร์เก็บ ssh key
+    - echo "$DEPLOY_PRIV_KEY" > ~/.ssh/id_ed25519 # เขียน private key ลงไฟล์
+    - chmod 600 ~/.ssh/id_ed25519 # จำกัดสิทธิ์ไฟล์ key
+    - ssh-keyscan -p "${DEPLOY_PORT}" "$DEPLOY_HOST" >> ~/.ssh/known_hosts || true # เพิ่ม host key ล่วงหน้า กันค้างรอ prompt
+  script:
+    - ssh -p "$DEPLOY_PORT" -i ~/.ssh/id_ed25519 "${DEPLOY_USER}@${DEPLOY_HOST}" "cd ${DEPLOY_PATH} && docker compose -f docker-compose.prod.yml down" # สั่งหยุดและลบ container ทั้งหมดของ production (docker compose down)
+  rules:
+    - when: manual # ต้องกดรันเองเท่านั้น ไม่มีทางรันอัตโนมัติ
+      allow_failure: true # ถ้า fail ก็ไม่ทำให้ pipeline โดยรวมแสดงว่า fail

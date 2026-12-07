@@ -1,0 +1,93 @@
+# สำหรับ "เครื่องพัฒนา": build จากซอร์สโค้ดแล้วรันทั้งระบบ
+#   docker network create app_net      (ครั้งแรกครั้งเดียว)
+#   docker compose up -d --build
+# ค่าที่ปรับได้ส่วนใหญ่อยู่ในไฟล์ .env (ดู .env.example) ส่วนรหัสผ่านฐานข้อมูลและ
+# พอร์ตของ db / phpmyadmin กำหนดไว้ในไฟล์นี้
+services:
+  db:
+      image: mysql:8.0
+      command: >
+        --character-set-server=utf8mb4
+        --collation-server=utf8mb4_unicode_ci
+      ports:
+      # เลขซ้าย = พอร์ตบนเครื่อง, เลขขวา = พอร์ตใน container
+      # ถ้าชนกับ MySQL ของ XAMPP ให้แก้เฉพาะเลขซ้าย เช่น "3307:3306"
+      - "3306:3306"    # เปิดพอร์ต MySQL ออกมาหา host
+      environment:
+        # รหัสผ่าน root ต้องตรงกับ DB_PASS ใน .env, PMA_PASSWORD และ healthcheck ด้านล่าง
+        MYSQL_ROOT_PASSWORD: rootpassword
+        MYSQL_DATABASE: skills_db
+        MYSQL_USER: user1
+        MYSQL_PASSWORD: user1_1234
+        TZ: Asia/Bangkok
+      volumes:
+        - db_data:/var/lib/mysql
+        - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+        
+      healthcheck:
+        # -h 127.0.0.1 = ตรวจผ่าน TCP จะได้ไม่ขึ้น healthy ตอน MySQL ยังโหลด schema.sql
+        test: ["CMD","mysqladmin","ping","-h","127.0.0.1","-uroot","-prootpassword"]
+        interval: 10s
+        timeout: 5s
+        retries: 10
+        start_period: 60s
+      networks: [app_net]
+
+  phpmyadmin:
+    image: phpmyadmin:latest
+    environment:
+      PMA_HOST: db
+      PMA_USER: root
+      PMA_PASSWORD: rootpassword
+    ports:
+      - "8080:80"      # ถ้าพอร์ต 8080 ชนกับโปรแกรมอื่น ให้แก้เฉพาะเลขซ้าย
+    depends_on:
+      - db
+    networks: [app_net]
+
+  backend:
+    build: ./backend
+    env_file:
+      - ./.env
+    environment:
+      DB_HOST: db
+      # BACKEND_PORT (จาก .env) คือพอร์ตเดียวที่ใช้ทั้งฝั่ง host (ด้านซ้ายของ
+      # ports: ด้านล่าง) และฝั่งในคอนเทนเนอร์ (ตัวแปร PORT ที่ server.js อ่าน
+      # จริง — ดู backend/server.js) ไม่ต้องจำ/ตั้งสองค่าแยกกัน
+      PORT: ${BACKEND_PORT:-7000}
+    ports:
+      - "${BACKEND_PORT:-7000}:${BACKEND_PORT:-7000}"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [app_net]
+    volumes:
+      - ./backend/uploads:/app/uploads
+
+  frontend:
+    build: ./frontend
+    environment:
+      # FRONTEND_PORT (จาก .env) คือพอร์ตเดียวที่ใช้ทั้งฝั่ง host และฝั่งใน
+      # คอนเทนเนอร์ (NITRO_PORT คือตัวแปรที่ Nuxt/Nitro dev server อ่านจริง)
+      NITRO_PORT: ${FRONTEND_PORT:-3000}
+      # ค่าว่าง (ค่าเริ่มต้น) = หน้าเว็บหาที่อยู่ของ backend เองจาก host/IP/โดเมนที่
+      # เบราว์เซอร์ใช้เปิดเว็บ ใช้ได้ทั้ง localhost, 127.0.0.1, IP วง LAN และโดเมนจริง
+      # โดยไม่ต้องแก้ไฟล์นี้ กำหนด NUXT_PUBLIC_API_BASE ในไฟล์ .env เฉพาะกรณี
+      # backend ไม่ได้อยู่ที่ <host เดียวกับหน้าเว็บ>:${BACKEND_PORT} (ดู .env.example)
+      NUXT_PUBLIC_API_BASE: ${NUXT_PUBLIC_API_BASE:-}
+      # บอก frontend ว่า backend ฟังอยู่ที่พอร์ตไหน (ใช้ตอน auto-detect —
+      # ดู composables/useApiBase.js) ให้ตรงกับ BACKEND_PORT เสมอโดยไม่ต้อง
+      # ตั้งซ้ำสองที่ — เปลี่ยน BACKEND_PORT ค่าเดียว ทั้งสองฝั่งซิงก์กันเอง
+      NUXT_PUBLIC_API_PORT: ${BACKEND_PORT:-7000}
+    ports:
+      - "${FRONTEND_PORT:-3000}:${FRONTEND_PORT:-3000}"
+    depends_on:
+      - backend
+    networks: [app_net]
+
+volumes:
+  db_data:
+
+networks:
+  app_net:
+    external: true

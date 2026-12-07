@@ -1,0 +1,566 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Personnel Evaluation System API (Teaching Template)",
+    "version": "1.0.0",
+    "description": "API สำหรับการสอน: Health, Auth, Users CRUD, รอบการประเมิน/ตัวชี้วัด, และการอัปโหลดไฟล์หลักฐาน (evidence). สเปกนี้ปรับให้ตรงกับ route จริงในโค้ด backend ทั้งหมด (routes/*.js) — ดู openapi.md ในโฟลเดอร์นี้สำหรับคำอธิบายแบบอ่านง่ายของทุก endpoint"
+  },
+  "servers": [
+    {
+      "url": "http://localhost:7000",
+      "description": "ค่าเริ่มต้นเวลา dev บนเครื่องเดียว (ถ้าเปิดผ่าน host อื่น ให้แก้ URL นี้เป็น host:7000 ของคุณเอง หรือดูที่แถบ \"Servers\" ของหน้า /docs)"
+    }
+  ],
+  "tags": [
+    { "name": "Health", "description": "เช็กว่า server มีชีวิตอยู่ไหม" },
+    { "name": "Auth", "description": "เข้าสู่ระบบด้วย JWT" },
+    { "name": "Users", "description": "จัดการผู้ใช้ (CRUD) — ส่วนใหญ่จำกัดเฉพาะ admin" },
+    { "name": "Periods & Indicators", "description": "ข้อมูลประกอบฟอร์มอัปโหลด: รอบการประเมิน, ตัวชี้วัด, ชนิดหลักฐาน" },
+    { "name": "Attachments", "description": "อัปโหลด/บันทึกไฟล์หลักฐาน — endpoint ที่หน้าเว็บ /upload เรียกใช้จริง" },
+    { "name": "Upload (legacy)", "description": "ชุด endpoint อัปโหลดอีกชุดที่เขียนคู่ขนานกันไว้ (controllers/upload.controller.js) ใช้ตาราง attachments เดียวกัน แต่คนละ route/คนละ logic กับ Attachments ด้านบน — ยังใช้งานได้ปกติ แต่ไม่ใช่ตัวที่ frontend เรียกจริงตอนนี้" }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": ["Health"],
+        "summary": "Health check",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "service": { "type": "string", "example": "vecskill-backend" },
+                    "time": { "type": "string", "format": "date-time" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    "/api/auth/login": {
+      "post": {
+        "tags": ["Auth"],
+        "summary": "Login (JWT)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "email": { "type": "string", "example": "admin@vecskill.ovec" },
+                  "password": { "type": "string", "example": "12345678" }
+                },
+                "required": ["email", "password"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Login สำเร็จ",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean", "example": true },
+                    "accessToken": { "type": "string" },
+                    "user": { "$ref": "#/components/schemas/PublicUser" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "ไม่ได้ส่ง email/password มา", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "อีเมลหรือรหัสผ่านไม่ถูกต้อง", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+
+    "/api/users/server": {
+      "get": {
+        "tags": ["Users"],
+        "summary": "List users (server-side pagination/search/sort)",
+        "description": "ทุก role ที่ login อยู่เรียกได้ (admin/evaluator/evaluatee)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "page", "in": "query", "schema": { "type": "integer", "default": 1 } },
+          { "name": "itemsPerPage", "in": "query", "schema": { "type": "integer", "default": 10 } },
+          { "name": "sortBy", "in": "query", "schema": { "type": "string", "default": "id", "enum": ["id", "name_th", "email", "role", "created_at"] } },
+          { "name": "sortDesc", "in": "query", "schema": { "type": "boolean", "default": true } },
+          { "name": "search", "in": "query", "schema": { "type": "string" }, "description": "ค้นหาแบบ LIKE ข้าม id/name_th/email/role พร้อมกัน" }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean" },
+                    "items": { "type": "array", "items": { "$ref": "#/components/schemas/PublicUser" } },
+                    "total": { "type": "integer" },
+                    "page": { "type": "integer" },
+                    "itemsPerPage": { "type": "integer" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    "/api/users": {
+      "get": {
+        "tags": ["Users"],
+        "summary": "List users",
+        "description": "ทุก role ที่ login อยู่เรียกได้ — แต่ admin เห็นทุกคน ส่วน role อื่นเห็นแค่ข้อมูลของตัวเอง",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean" },
+                    "items": { "type": "array", "items": { "$ref": "#/components/schemas/PublicUser" } },
+                    "total": { "type": "integer" }
+                  }
+                }
+              }
+            }
+          },
+          "403": { "description": "ไม่มีสิทธิ์ (ไม่น่าเกิดถ้า login อยู่จริง)", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      },
+      "post": {
+        "tags": ["Users"],
+        "summary": "Create user",
+        "description": "จำกัดเฉพาะ role admin เท่านั้น",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name_th": { "type": "string", "example": "ครูทดสอบ" },
+                  "email": { "type": "string", "example": "test@vecskill.ovec" },
+                  "password": { "type": "string", "example": "12345678" },
+                  "role": { "$ref": "#/components/schemas/Role" }
+                },
+                "required": ["name_th", "email", "password"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": { "application/json": { "schema": { "type": "object", "properties": { "success": { "type": "boolean" }, "data": { "$ref": "#/components/schemas/PublicUser" } } } } }
+          },
+          "400": { "description": "ข้อมูลไม่ครบ (name_th/email/password)", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "409": { "description": "อีเมลซ้ำกับที่มีอยู่แล้ว", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+
+    "/api/users/{id}": {
+      "get": {
+        "tags": ["Users"],
+        "summary": "Get user by id",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/UserId" }],
+        "responses": {
+          "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object", "properties": { "success": { "type": "boolean" }, "data": { "$ref": "#/components/schemas/PublicUser" } } } } } },
+          "404": { "description": "Not Found", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      },
+      "put": {
+        "tags": ["Users"],
+        "summary": "Update user (partial)",
+        "description": "จำกัดเฉพาะ role admin เท่านั้น — ส่งเฉพาะฟิลด์ที่ต้องการแก้ไขก็พอ",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/UserId" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name_th": { "type": "string" },
+                  "email": { "type": "string" },
+                  "role": { "$ref": "#/components/schemas/Role" },
+                  "password": { "type": "string", "description": "ถ้าส่งมาจะถูก hash แล้วเขียนทับรหัสผ่านเดิม" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Updated", "content": { "application/json": { "schema": { "type": "object", "properties": { "success": { "type": "boolean" }, "data": { "$ref": "#/components/schemas/PublicUser" } } } } } },
+          "404": { "description": "ไม่พบผู้ใช้", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "409": { "description": "อีเมลใหม่ซ้ำกับคนอื่น", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      },
+      "delete": {
+        "tags": ["Users"],
+        "summary": "Delete user",
+        "description": "จำกัดเฉพาะ role admin เท่านั้น",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/UserId" }],
+        "responses": {
+          "200": { "description": "Deleted", "content": { "application/json": { "schema": { "type": "object", "properties": { "success": { "type": "boolean" } } } } } },
+          "403": { "description": "ไม่ใช่ admin", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "404": { "description": "ไม่พบผู้ใช้", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+
+    "/api/periods/active": {
+      "get": {
+        "tags": ["Periods & Indicators"],
+        "summary": "List active evaluation periods",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": { "type": "integer" },
+                      "code": { "type": "string", "example": "Y2568" },
+                      "name_th": { "type": "string" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    "/api/indicators": {
+      "get": {
+        "tags": ["Periods & Indicators"],
+        "summary": "List active indicators",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "period_id", "in": "query", "schema": { "type": "integer" }, "description": "รับไว้แต่ปัจจุบัน endpoint นี้ยังไม่ได้กรองตามค่านี้จริง (คืนตัวชี้วัดที่ active=1 ทั้งหมด) — ดูหมายเหตุใน routes/attachments.js" }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": { "type": "integer" },
+                      "code": { "type": "string", "example": "T1-PLAN" },
+                      "name_th": { "type": "string" },
+                      "type": { "type": "string", "example": "score_1_4" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    "/api/indicators/{id}/evidence-types": {
+      "get": {
+        "tags": ["Periods & Indicators"],
+        "summary": "List evidence types allowed for an indicator",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer" }, "description": "indicator id" }],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": { "type": "integer" },
+                      "name_th": { "type": "string" },
+                      "mime_list": { "type": "array", "items": { "type": "string" }, "description": "ค่า default ตายตัวตอนนี้ ['application/pdf','image/png','image/jpeg','image/webp'] ทุก evidence_type (ตารางจริงยังไม่มีคอลัมน์เก็บค่านี้แยกต่อรายการ)" },
+                      "max_mb": { "type": "integer", "example": 10 }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    "/api/attachments": {
+      "post": {
+        "tags": ["Attachments"],
+        "summary": "Upload an evidence file (endpoint ที่หน้าเว็บ /upload ใช้งานจริง)",
+        "description": "evaluatee อัปโหลดของตัวเอง หรือ evaluator อัปโหลดแทน evaluatee ที่ตนดูแล (ต้องส่ง evaluatee_id มาด้วย) — ตรวจสอบตามลำดับ: period ต้อง active, indicator ต้อง active, คู่ indicator/evidence_type ต้องได้รับอนุญาต, และผู้อัปโหลดต้องมีสิทธิ์ในรอบนั้นจริง",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "period_id": { "type": "integer" },
+                  "indicator_id": { "type": "integer" },
+                  "evidence_type_id": { "type": "integer" },
+                  "evaluatee_id": { "type": "integer", "description": "บังคับเฉพาะตอนผู้อัปโหลดเป็น role evaluator" },
+                  "note": { "type": "string", "description": "ไม่บังคับ" },
+                  "file": { "type": "string", "format": "binary" }
+                },
+                "required": ["period_id", "indicator_id", "evidence_type_id", "file"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Uploaded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": { "type": "integer" },
+                    "message": { "type": "string", "example": "uploaded" },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "period_id": { "type": "integer" },
+                        "indicator_id": { "type": "integer" },
+                        "evidence_type_id": { "type": "integer" },
+                        "evaluatee_id": { "type": "integer" }
+                      }
+                    },
+                    "file": {
+                      "type": "object",
+                      "properties": {
+                        "name": { "type": "string" },
+                        "mime": { "type": "string" },
+                        "size_bytes": { "type": "integer" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": { "description": "ไม่มีสิทธิ์ (ไม่ได้ถูก assign ในรอบนี้ / ไม่ใช่ evaluatee-evaluator คู่กัน)" },
+          "404": { "description": "ไม่พบ period หรือ indicator ที่ active อยู่" },
+          "409": { "description": "indicator กับ evidence_type นี้ไม่ได้รับอนุญาตให้คู่กัน" },
+          "422": { "description": "ข้อมูลไม่ครบ หรือไม่มีไฟล์แนบมา" }
+        }
+      }
+    },
+
+    "/api/upload/evidence": {
+      "post": {
+        "tags": ["Upload (legacy)"],
+        "summary": "Upload evidence (evaluatee เท่านั้น)",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "period_id": { "type": "integer" },
+                  "indicator_id": { "type": "integer" },
+                  "evidence_type_id": { "type": "integer" },
+                  "file": { "type": "string", "format": "binary" }
+                },
+                "required": ["period_id", "indicator_id", "evidence_type_id", "file"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "Uploaded", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AttachmentResponse" } } } },
+          "400": { "description": "ข้อมูลไม่ครบ / ไม่มีไฟล์" },
+          "401": { "description": "ไม่มี/ไม่มี user จาก token" },
+          "403": { "description": "period ปิดแล้ว หรือไม่ได้ถูก assign ในรอบนี้" }
+        }
+      }
+    },
+    "/api/upload/mine": {
+      "get": {
+        "tags": ["Upload (legacy)"],
+        "summary": "List my evidence files (evaluatee เท่านั้น)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "period_id", "in": "query", "schema": { "type": "integer" } },
+          { "name": "indicator_id", "in": "query", "schema": { "type": "integer" } },
+          { "name": "evidence_type_id", "in": "query", "schema": { "type": "integer" } }
+        ],
+        "responses": {
+          "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object", "properties": { "success": { "type": "boolean" }, "data": { "type": "array", "items": { "$ref": "#/components/schemas/Attachment" } } } } } } }
+        }
+      }
+    },
+    "/api/upload/{id}": {
+      "delete": {
+        "tags": ["Upload (legacy)"],
+        "summary": "Delete my evidence file (evaluatee เท่านั้น ของตัวเองเท่านั้น และต้อง period ยังเปิดอยู่)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/AttachmentId" }],
+        "responses": {
+          "200": { "description": "Deleted" },
+          "403": { "description": "period ปิดแล้ว" },
+          "404": { "description": "ไม่พบไฟล์ หรือไม่ใช่ของคุณ" }
+        }
+      },
+      "patch": {
+        "tags": ["Upload (legacy)"],
+        "summary": "Update evidence metadata (ไม่แตะไฟล์จริง)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/AttachmentId" }],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "indicator_id": { "type": "integer" },
+                  "evidence_type_id": { "type": "integer" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Updated", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AttachmentResponse" } } } },
+          "400": { "description": "คู่ indicator/evidence_type ใหม่ไม่ถูกต้อง" },
+          "403": { "description": "period ปิดแล้ว" },
+          "404": { "description": "ไม่พบไฟล์ หรือไม่ใช่ของคุณ" }
+        }
+      }
+    },
+    "/api/upload/{id}/file": {
+      "put": {
+        "tags": ["Upload (legacy)"],
+        "summary": "Replace the file of an existing evidence record",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "$ref": "#/components/parameters/AttachmentId" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": { "type": "object", "properties": { "file": { "type": "string", "format": "binary" } }, "required": ["file"] }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Updated", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AttachmentResponse" } } } },
+          "400": { "description": "ไม่มีไฟล์แนบมา" },
+          "403": { "description": "period ปิดแล้ว" },
+          "404": { "description": "ไม่พบไฟล์ หรือไม่ใช่ของคุณ" }
+        }
+      }
+    },
+    "/api/upload/evaluatee/{evaluateeId}": {
+      "get": {
+        "tags": ["Upload (legacy)"],
+        "summary": "List evidence files of an evaluatee (evaluator เท่านั้น)",
+        "description": "หมายเหตุ: endpoint นี้ยังไม่เช็กว่า evaluator คนที่เรียกถูก assign ให้ดูแล evaluateeId นี้จริงหรือไม่ — ดูคอมเมนต์ใน controllers/upload.controller.js",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "evaluateeId", "in": "path", "required": true, "schema": { "type": "integer" } },
+          { "name": "period_id", "in": "query", "schema": { "type": "integer" } }
+        ],
+        "responses": {
+          "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object", "properties": { "success": { "type": "boolean" }, "data": { "type": "array", "items": { "$ref": "#/components/schemas/Attachment" } } } } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    },
+    "parameters": {
+      "UserId": { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } },
+      "AttachmentId": { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }
+    },
+    "schemas": {
+      "Role": { "type": "string", "enum": ["admin", "evaluator", "evaluatee"] },
+      "PublicUser": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" },
+          "name_th": { "type": "string" },
+          "email": { "type": "string" },
+          "role": { "$ref": "#/components/schemas/Role" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "properties": {
+          "success": { "type": "boolean", "example": false },
+          "message": { "type": "string" }
+        }
+      },
+      "Attachment": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" },
+          "period_id": { "type": "integer" },
+          "evaluatee_id": { "type": "integer" },
+          "indicator_id": { "type": "integer" },
+          "evidence_type_id": { "type": "integer" },
+          "file_name": { "type": "string" },
+          "mime_type": { "type": "string" },
+          "size_bytes": { "type": "integer" },
+          "storage_path": { "type": "string" },
+          "note": { "type": "string", "nullable": true },
+          "created_at": { "type": "string", "format": "date-time" },
+          "url": { "type": "string", "description": "คำนวณสดตอนตอบ response จาก storage_path เช่น /uploads/1/4/169..._x.pdf" }
+        }
+      },
+      "AttachmentResponse": {
+        "type": "object",
+        "properties": {
+          "success": { "type": "boolean" },
+          "data": { "$ref": "#/components/schemas/Attachment" }
+        }
+      }
+    }
+  }
+}
